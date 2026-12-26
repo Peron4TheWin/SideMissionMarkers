@@ -21,6 +21,7 @@
 #include "vicehook/main.h"
 #include "vicehook/natives.h"
 #include "vicehook/nativecaller.h"
+#include "vise/vise.h"
 #include "side.h"
 
 static constexpr uint32_t kGameBuild = 1794606036u;
@@ -239,7 +240,8 @@ static DWORD g_lastSpriteCheck = 0;
 static int g_spriteChecks = 0;
 static bool g_spriteVerified = false;
 static float g_lastPx = 0.0f, g_lastPy = 0.0f;
-static volatile LONG g_stLang = 0;  // 0 en, 1 es
+enum : LONG { kLangEn = 0, kLangEs = 1, kLangVi = 2 };
+static volatile LONG g_stLang = kLangEn;
 static bool g_langDetected = false;
 
 struct VhMarkerInfo {
@@ -269,19 +271,6 @@ static constexpr uint32_t kSideMarkerSprite = 0x84BA40CCu;   // BLIP_MISSION_UNK
 static constexpr uint32_t kSideMarkerColour = 0x550E9B04u;  // VH_MARKER_COLOUR_PINK
 
 static uint32_t g_entryLabel[kSideMissionCount] = {};
-static signed char g_entryLabelOk[kSideMissionCount] = {};
-
-static uint32_t entryLabel(int i) {
-    if (g_entryLabel[i] != 0) return g_entryLabel[i];
-    char key[48];
-    snprintf(key, sizeof key, "SIDEMISSION_SIDE_%02d", i);
-    uint32_t h = joaat32(key);
-    if (h == 0) h = 1;
-    g_entryLabel[i] = h;
-    g_entryLabelOk[i] = (pTextLabelSet && pTextLabelSet(h, kSideMissions[i].name)) ? 1 : -1;
-    if (g_entryLabelOk[i] == 1) ++g_sideLabelOk;
-    return h;
-}
 
 static void rawRemoveBlipLegacy(int id) {
     __try {
@@ -330,8 +319,7 @@ static int spawnSideBlip(int i) {
     if (id != 0) {
         if (pMarkerSprite && pMarkerSprite(id, kSideMarkerSprite)) ++g_sideSpriteOk;
         if (pMarkerColour && pMarkerColour(id, kSideMarkerColour)) ++g_sideColourOk;
-        const uint32_t label = entryLabel(i);
-        if (pMarkerName && label && g_entryLabelOk[i] == 1) pMarkerName(id, label);
+        if (pMarkerName && g_entryLabel[i]) pMarkerName(id, g_entryLabel[i]);
     }
     g_sideBlips[i] = id;
     if (id != 0) {
@@ -360,7 +348,7 @@ static void syncSideMarkerSprites() {
         }
         if (pMarkerSprite(id, kSideMarkerSprite)) {
             ++reapplied;
-            if (pMarkerName && g_entryLabel[i] != 0 && g_entryLabelOk[i] == 1) pMarkerName(id, g_entryLabel[i]);
+            if (pMarkerName && g_entryLabel[i] != 0) pMarkerName(id, g_entryLabel[i]);
         }
     }
     if (checked > 0 && ok == checked) g_spriteVerified = true;
@@ -486,7 +474,23 @@ static void removeSideBlips() {
 // ---------------------------------------------------------------------------
 // Language
 // ---------------------------------------------------------------------------
+// The game has no Vietnamese: a translation mod replaces another language's text, so only the ini can tell.
+static bool languageFromIni() {
+    char val[16] = {};
+    GetPrivateProfileStringA("SideMissionMarkers", "language", "auto", val, sizeof val, g_ini);
+    if (_stricmp(val, "en") == 0) g_stLang = kLangEn;
+    else if (_stricmp(val, "es") == 0) g_stLang = kLangEs;
+    else if (_stricmp(val, "vi") == 0) g_stLang = kLangVi;
+    else return false;
+    fileLog("side-markers: language %s from the ini", val);
+    return true;
+}
+
 static void detectLanguage() {
+    if (languageFromIni()) {
+        g_langDetected = true;
+        return;
+    }
     uint32_t id = 0;
     bool ok = false;
     __try {
@@ -501,20 +505,71 @@ static void detectLanguage() {
             case 0xdd3ecfefu:  // "es-419"
             case 0xc4064d13u:  // "es-ar"
             case 0xb6b2ed54u:  // "es-arb"
-                g_stLang = 1;
+                g_stLang = kLangEs;
                 break;
             default:
-                g_stLang = 0;
+                g_stLang = kLangEn;
                 break;
         }
     }
     g_langDetected = true;
-    fileLog("side-markers: game language %s -> %s", ok ? "detected" : "unavailable", g_stLang == 1 ? "es" : "en");
+    fileLog("side-markers: game language %s -> %s", ok ? "detected" : "unavailable", g_stLang == kLangEs ? "es" : "en");
+}
+
+struct MissionTextVi {
+    const char* match;
+    const char* title;
+    const char* desc;
+};
+static const MissionTextVi kMissionTextsVi[] = {
+    {"Skunk Apeology", "Skunk Apeology 101 (tờ rơi của Kirk)",
+     "Đọc một tờ rơi Skunk Ape của Kirk rồi gọi số đó trong danh bạ để bắt đầu nhiệm vụ. Anh ta chờ bạn vào ban đêm gần sông Pelican."},
+    {"Final Flush", "The Final Flush (mã QR #NoFlushers)",
+     "Dùng WAiNK quét tờ rơi #NoFlushers, họ sẽ nhắn tin cho bạn và nhiệm vụ The Final Flush bắt đầu."},
+    {"Retest Freddie", "Retest Freddie's Defenses (hầm của Freddie)",
+     "Dời thùng container để vào hầm của Freddie và né mìn của gã: một kẻ hoang tưởng sẽ trả tiền để bạn thử những thử thách ngày càng khó."},
+    {"McKittrick", "Check Out McKittrick Farm (tờ rơi của Kyle)",
+     "Đọc tin tuyển người của Kyle rồi gọi cho cậu ta: có việc phun thuốc diệt côn trùng ở McKittrick Farm."},
+    {"Gellhorn's Missing", "Gellhorn's Missing Tourists (tờ rơi tìm người mất tích)",
+     "Xem các tờ rơi tìm người mất tích để gom manh mối và mở nhiệm vụ du khách mất tích ở Gellhorn."},
+    {"UFO Abduction", "UFO Abduction (chiếc xe bị bỏ lại)",
+     "Tìm chiếc xe bị bỏ lại đang mở cửa rồi lần theo dấu vết: một vụ người ngoài hành tinh bắt cóc."},
+    {"Defeat Satan", "Defeat Satan (nhà Circles of Hell)",
+     "Đến nhà Circles of Hell vào ban đêm khi gara đang mở: hai dân mê nhạc metal đang mở tiệc."},
+    {"Mushroom Trip", "Mushroom Trip (container màu cam)",
+     "Tìm thùng container màu cam đang mở và ăn nấm trong hộp để rơi vào ảo giác rồi chạy hết chặng đường."},
+    {"Scarlet Sun", "Scarlet Sun (quầy xem hào quang)",
+     "Sunshine xem hào quang ở bãi đỗ xe: có thể gặp cô ấy ở Grayson hoặc ngoài bãi biển."},
+    {"Capri Cops", "Capri Cops (By Invitation Only)",
+     "Để bị truy nã 1 hoặc 2 sao ở trung tâm Capri rồi đầu hàng: bạn sẽ tỉnh dậy trong khu phòng giam bí mật."},
+    {"Bring Out the Chimp", "Bring Out the Chimp (nhóm biểu tình Dodos Rising)",
+     "Nói chuyện với nhóm biểu tình Dodos Rising gần đường cao tốc ở phía nam VCIA rồi chờ tin nhắn của Noah."},
+    {"Sisters of the Sea", "Sisters of the Sea (nhóm biểu tình Dodos Rising)",
+     "Tìm nhóm biểu tình Dodos Rising bên ngoài Oceanarium ở Catalan Key rồi chờ tin nhắn của Rosebud."},
+    {"Russo", "President Russo's Bunkers (Jose Bermudez)",
+     "Jose Bermudez, đứng cạnh đài tưởng niệm Friends of Freedom, nói có bằng chứng cái chết của Russo là dàn dựng."},
+    {"No Paws", "No Paws Clause (người mặc đồ cáo)",
+     "Ban đêm, Chase - người mặc bộ đồ cáo - bị cảnh sát dồn vào đường cùng. Hãy giúp anh ta thoát thân trước khi họ nổ súng."},
+    {"Stuntman", "The Unknown Stuntman (Papa Audacity)",
+     "Một diễn viên đóng thế đang quay quảng cáo ở Ocean Beach và cần người giúp một tay."},
+};
+
+static const MissionTextVi* missionTextVi(const char* name) {
+    if (InterlockedCompareExchange(&g_stLang, 0, 0) != kLangVi) return nullptr;
+    for (const MissionTextVi& t : kMissionTextsVi)
+        if (strstr(name, t.match)) return &t;
+    return nullptr;
+}
+
+static const char* sideMissionTitle(const char* name) {
+    const MissionTextVi* vi = missionTextVi(name);
+    return vi ? vi->title : name;
 }
 
 static const char* sideMissionDesc(const char* name) {
     if (!name) return "";
-    const bool es = InterlockedCompareExchange(&g_stLang, 0, 0) == 1;
+    if (const MissionTextVi* vi = missionTextVi(name)) return vi->desc;
+    const bool es = InterlockedCompareExchange(&g_stLang, 0, 0) == kLangEs;
     if (strstr(name, "Skunk Apeology")) return es
         ? "Lee un flyer del Skunk Ape de Kirk y llamalo desde tus contactos para arrancar la mision. Te espera de noche cerca del rio Pelican."
         : "Read one of Kirk's Skunk Ape flyers and call the number from your contacts to start the mission. He waits for you at night near the Pelican River.";
@@ -573,26 +628,35 @@ static const char* sideMissionDesc(const char* name) {
 //   _TRY_GET_LOCATION_ZONE_DISPLAY_INFO(location, state, out) -> name/description labels
 // then shows the same card the game gives its own mission places.
 // Our blips are not in any location record, so we hook the two helper functions the find
-// natives wrap: for our marker blips they answer a real zone-display-info hash whose text
-// labels are temporarily pointed (via ViceHook textLabelSet) at this marker's title and
-// description. Any other blip restores the zone's own text.
+// natives wrap: for our marker blips they answer a real location that has a card. A third
+// hook, on the function that reads that card, swaps in the mission's own label hashes.
+// Every mission needs its own hashes: the card keeps its old text while they stay the same.
 // ---------------------------------------------------------------------------
 static constexpr uint32_t kCardLocation = 0xA21F22B2u;
 //   helperA(0x03CE3A70): void helper(u32* outLocation, u32 blip)
 //   helperB(0x03CE3A90): u64  helper(u32 blip) -> (index << 32) | location
 static constexpr uint32_t kFindBlipHelperRva = 0x03CE3A70u;
 static constexpr uint32_t kFindBlipPackedHelperRva = 0x03CE3A90u;
+//   zoneInfo(0x0450D6E0): bool fn(u32 location, u8 state, ZoneDisplayInfo* out)
+static constexpr uint32_t kZoneInfoRva = 0x0450D6E0u;
+
+struct ZoneDisplayInfo {
+    uint32_t unknown0[4];
+    uint32_t nameLabel;
+    uint32_t descLabel;
+    uint32_t unknown1[2];
+};
+static_assert(sizeof(ZoneDisplayInfo) == 32, "the game copies 32 bytes");
 
 typedef void (*FindBlipHelperFn)(uint32_t* outLocation, uint32_t blip);
 typedef uint64_t (*FindBlipPackedHelperFn)(uint32_t blip);
+typedef bool (*ZoneInfoFn)(uint32_t location, uint8_t state, ZoneDisplayInfo* out);
 static FindBlipHelperFn g_origFindBlipHelper = nullptr;
 static FindBlipPackedHelperFn g_origFindBlipPackedHelper = nullptr;
-static uint32_t g_cardNameLabel = 0;
-static uint32_t g_cardDescLabel = 0;
-static char g_cardOrigTitle[512] = {};
-static char g_cardOrigDesc[512] = {};
-static char g_cardOrigSaved = 0;
-static volatile LONG g_cardLabelsOurs = 0;
+static ZoneInfoFn g_origZoneInfo = nullptr;
+static uint32_t g_cardDescLabel[kSideMissionCount] = {};
+static volatile LONG g_cardMission = -1;  // the mission of the blip asked about last, -1 for a blip of the game
+static volatile LONG g_cardsShown = 0;
 
 static int sideIndexForBlipId(uint32_t blip) {
     if (!blip) return -1;
@@ -602,46 +666,100 @@ static int sideIndexForBlipId(uint32_t blip) {
     return -1;
 }
 
-static void cardShowFor(int idx) {
-    if (!pTextLabelSet || !g_cardNameLabel || !g_cardDescLabel || idx < 0 || idx >= kSideMissionCount) return;
-    const SideMission& m = kSideMissions[idx];
-    pTextLabelSet(g_cardNameLabel, m.name ? m.name : "");
-    pTextLabelSet(g_cardDescLabel, sideMissionDesc(m.name));
-    InterlockedExchange(&g_cardLabelsOurs, 1);
+// VISE's textLabelSet only rewords labels the game already has, and reports success for the others too.
+static constexpr uint64_t kViseTextSetNative = 0x5649534554585354ull;  // VISE::_TEXT_SET, at most 255 bytes
+
+static bool setNewText(uint32_t hash, const char* text) {
+    if (nativeExists(kViseTextSetNative))
+        return vh::invoke<int>(kViseTextSetNative, uint64_t(hash), uint64_t(reinterpret_cast<uintptr_t>(text))) == 1;
+    return pTextLabelSet && pTextLabelSet(hash, text);
 }
 
-static void cardRestore() {
-    if (InterlockedExchange(&g_cardLabelsOurs, 0) == 0) return;
-    if (pTextLabelClear) {
-        if (g_cardNameLabel) pTextLabelClear(g_cardNameLabel);
-        if (g_cardDescLabel) pTextLabelClear(g_cardDescLabel);
-    } else if (pTextLabelSet && g_cardOrigSaved) {
-        if (g_cardNameLabel) pTextLabelSet(g_cardNameLabel, g_cardOrigTitle);
-        if (g_cardDescLabel) pTextLabelSet(g_cardDescLabel, g_cardOrigDesc);
+static uint32_t missionLabel(const char* kind, int i, const char* text) {
+    char key[48];
+    snprintf(key, sizeof key, "SIDEMISSION_%s_%02d", kind, i);
+    const uint32_t hash = joaat32(key);
+    return setNewText(hash, text) ? hash : 0;
+}
+
+// Gives every mission its name and description; true once done, or once it is no use trying again.
+static bool missionTextsInit() {
+    static bool done = false;
+    static int tries = 0;
+    if (done) return true;
+    int ok = 0;
+    for (int i = 0; i < kSideMissionCount; ++i) {
+        const char* name = kSideMissions[i].name;
+        int first = 0;
+        while (strcmp(kSideMissions[first].name, name) != 0) ++first;
+        if (first < i) {
+            g_entryLabel[i] = g_entryLabel[first];
+            g_cardDescLabel[i] = g_cardDescLabel[first];
+        } else {
+            if (!g_entryLabel[i]) g_entryLabel[i] = missionLabel("NAME", i, sideMissionTitle(name));
+            if (!g_cardDescLabel[i]) g_cardDescLabel[i] = missionLabel("DESC", i, sideMissionDesc(name));
+        }
+        if (g_entryLabel[i] && g_cardDescLabel[i]) ++ok;
     }
+    g_sideLabelOk = ok;
+    done = ok == kSideMissionCount || ++tries >= 300;
+    if (done) fileLog("side-markers: texts %d/%d after %d retries (%s)", ok, kSideMissionCount, tries,
+                      nativeExists(kViseTextSetNative) ? "VISE" : "ViceHook");
+    return done;
+}
+
+// Remembers the blip and tells whether its card is ours to answer.
+static bool cardSelect(uint32_t blip) {
+    int idx = sideIndexForBlipId(blip);
+    if (idx >= 0 && (!g_entryLabel[idx] || !g_cardDescLabel[idx] || !g_origZoneInfo)) idx = -1;
+    InterlockedExchange(&g_cardMission, idx);
+    return idx >= 0;
 }
 
 static void __fastcall detourFindBlipHelper(uint32_t* outLocation, uint32_t blip) {
-    if (outLocation) {
-        const int idx = sideIndexForBlipId(blip);
-        if (idx >= 0 && g_cardNameLabel && g_cardDescLabel) {
-            cardShowFor(idx);
-            *outLocation = kCardLocation;
-            return;
-        }
-    }
-    cardRestore();
-    if (g_origFindBlipHelper) g_origFindBlipHelper(outLocation, blip);
+    if (cardSelect(blip)) *outLocation = kCardLocation;
+    else g_origFindBlipHelper(outLocation, blip);
 }
 
 static uint64_t __fastcall detourFindBlipPackedHelper(uint32_t blip) {
-    const int idx = sideIndexForBlipId(blip);
-    if (idx >= 0 && g_cardNameLabel && g_cardDescLabel) {
-        cardShowFor(idx);
-        return uint64_t(kCardLocation);  // high half = index 0
+    if (cardSelect(blip)) return uint64_t(kCardLocation);  // high half = index 0
+    return g_origFindBlipPackedHelper(blip);
+}
+
+static bool __fastcall detourZoneInfo(uint32_t location, uint8_t state, ZoneDisplayInfo* out) {
+    const bool found = g_origZoneInfo(location, state, out);
+    const LONG idx = InterlockedCompareExchange(&g_cardMission, 0, 0);
+    if (found && location == kCardLocation && idx >= 0) {
+        out->nameLabel = g_entryLabel[idx];
+        out->descLabel = g_cardDescLabel[idx];
+        InterlockedIncrement(&g_cardsShown);
     }
-    cardRestore();
-    return g_origFindBlipPackedHelper ? g_origFindBlipPackedHelper(blip) : 0;
+    return found;
+}
+
+static const vise_host_api_v1* g_viseHost = nullptr;
+
+// VISE's own ViceHook.dll exports hookInstall but always answers 0, so ask VISE itself first.
+static bool installHook(uint32_t rva, void* detour, void** original, const unsigned char* expected, int size) {
+    if (g_viseHost) {
+        vise_hook_desc_v1 desc{};
+        desc.size = sizeof desc;
+        desc.target_rva = rva;
+        desc.detour = detour;
+        desc.original = original;
+        desc.expected = expected;
+        desc.expected_len = uint32_t(size);
+        vise_handle_t handle{};
+        const vise_status_t status = g_viseHost->register_hook(g_viseHost->ctx, &desc, &handle);
+        if (status != VISE_OK) fileLog("side-markers: VISE refused the hook at %08X (%s)", rva, vise_status_name(status));
+        return status == VISE_OK;
+    }
+    using HookInstallFn = int (*)(HMODULE, void*, void*, void**, const void*, int);
+    const HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
+    const auto hookInstall = vh ? reinterpret_cast<HookInstallFn>(GetProcAddress(vh, "hookInstall")) : nullptr;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
+    if (!hookInstall || !base) return false;
+    return hookInstall(g_self, reinterpret_cast<void*>(base + rva), detour, original, expected, size) != 0;
 }
 
 static bool g_cardHooksInit = false;
@@ -649,39 +767,29 @@ static bool g_cardHooksInit = false;
 static void cardHooksInit() {
     if (g_cardHooksInit) return;
     g_cardHooksInit = true;
-    const HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
-    if (!vh) return;
-    uint32_t buf[8] = {};
-    bool ok = false;
-    __try {
-        ok = vh::invoke<bool>(0xBA435D08165B8026ull, int(kCardLocation), 0,
-                              uint64_t(reinterpret_cast<uintptr_t>(buf)));
-    } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
-    if (ok) { g_cardNameLabel = buf[4]; g_cardDescLabel = buf[5]; }
-    if (pTextLabelGet) {
-        if (g_cardNameLabel) pTextLabelGet(g_cardNameLabel, g_cardOrigTitle, int(sizeof g_cardOrigTitle));
-        if (g_cardDescLabel) pTextLabelGet(g_cardDescLabel, g_cardOrigDesc, int(sizeof g_cardOrigDesc));
-        g_cardOrigSaved = 1;
-    }
-    fileLog("side-markers: card stand-in zone %08X ok=%d nameLabel=%08X descLabel=%08X",
-            kCardLocation, ok ? 1 : 0, g_cardNameLabel, g_cardDescLabel);
-    if (!g_cardNameLabel || !g_cardDescLabel) { fileLog("side-markers: no zone display info, card hooks off"); return; }
-    using HookInstallFn = int (*)(HMODULE, void*, void*, void**, const void*, int);
-    const auto hookInstall = reinterpret_cast<HookInstallFn>(GetProcAddress(vh, "hookInstall"));
-    if (!hookInstall) { fileLog("side-markers: hookInstall unavailable"); return; }
-    const uintptr_t base = reinterpret_cast<uintptr_t>(getGameBase());
-    if (!base) { fileLog("side-markers: no game base"); return; }
-    void* tA = reinterpret_cast<void*>(base + kFindBlipHelperRva);
-    void* tB = reinterpret_cast<void*>(base + kFindBlipPackedHelperRva);
-    unsigned char expA[6] = {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8D};
-    unsigned char expB[6] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28};
-    const int hA = hookInstall(g_self, tA, reinterpret_cast<void*>(&detourFindBlipHelper),
-                               reinterpret_cast<void**>(&g_origFindBlipHelper), expA, 6);
-    const int hB = hookInstall(g_self, tB, reinterpret_cast<void*>(&detourFindBlipPackedHelper),
-                               reinterpret_cast<void**>(&g_origFindBlipPackedHelper), expB, 6);
-    fileLog("side-markers: card helpers hooked location=%d (orig=%p) packed=%d (orig=%p)", hA,
-            reinterpret_cast<void*>(g_origFindBlipHelper), hB,
-            reinterpret_cast<void*>(g_origFindBlipPackedHelper));
+    static const unsigned char expZone[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20};
+    static const unsigned char expA[] = {0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8D};
+    static const unsigned char expB[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28};
+    // The card reader goes first: the other two only answer for our blips once it is in place.
+    const bool zone = installHook(kZoneInfoRva, reinterpret_cast<void*>(&detourZoneInfo),
+                                  reinterpret_cast<void**>(&g_origZoneInfo), expZone, sizeof expZone);
+    const bool location = zone && installHook(kFindBlipHelperRva, reinterpret_cast<void*>(&detourFindBlipHelper),
+                                              reinterpret_cast<void**>(&g_origFindBlipHelper), expA, sizeof expA);
+    const bool packed = zone && installHook(kFindBlipPackedHelperRva, reinterpret_cast<void*>(&detourFindBlipPackedHelper),
+                                            reinterpret_cast<void**>(&g_origFindBlipPackedHelper), expB, sizeof expB);
+    fileLog("side-markers: card hooks via %s: card=%d location=%d packed=%d", g_viseHost ? "VISE" : "ViceHook",
+            zone ? 1 : 0, location ? 1 : 0, packed ? 1 : 0);
+}
+
+static void logCardUse() {
+    static LONG logged = 0;
+    const LONG shown = InterlockedCompareExchange(&g_cardsShown, 0, 0);
+    const LONG idx = InterlockedCompareExchange(&g_cardMission, 0, 0);
+    static LONG lastIdx = -1;
+    if (shown == logged || idx < 0 || idx == lastIdx) return;
+    logged = shown;
+    lastIdx = idx;
+    fileLog("side-markers: card shown for %s", kSideMissions[idx].name);
 }
 
 // ---------------------------------------------------------------------------
@@ -851,15 +959,17 @@ static void mainLoop() {
 
         const bool ready = getGameBase() != nullptr && getGameVersion() == kGameBuild;
         if (ready) {
-            cardHooksInit();
             if (!g_langDetected) detectLanguage();
+            cardHooksInit();
+            logCardUse();
             if (InterlockedExchange(&g_cfgMenuReq, 0)) {
                 if (g_cfgMenuOpen) cfgClose();
                 else cfgOpen();
             }
             const bool inGame = PLAYER::PLAYER_PED_ID().valid();
             if (inGame) {
-                if (g_cfg.sideMarkers && !g_sideSpawned) addSideBlips();
+                const bool textsDone = missionTextsInit();
+                if (g_cfg.sideMarkers && !g_sideSpawned && textsDone) addSideBlips();
                 else if (!g_cfg.sideMarkers && g_sideSpawned) removeSideBlips();
                 if (g_cfg.sideMarkers && g_sideSpawned) {
                     if (InterlockedExchange(&g_sideDirty, 0)) applySideVisibility(true);
@@ -890,7 +1000,6 @@ static void initPaths() {
 static void onPluginUnload() {
     if (g_cfgMenuOpen) cfgClose();
     if (pKbUnregister) pKbUnregister(cfgKeyHandler);
-    cardRestore();
     removeSideBlips();
 }
 
@@ -933,4 +1042,19 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         scriptUnregister(module);
     }
     return TRUE;
+}
+
+// VISE calls this instead of only loading the plugin; the host table is where its hooks are.
+VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
+    if (!host || !info || host->abi_major != VISE_ABI_MAJOR) return VISE_ERR_ABI_MISMATCH;
+    info->size = sizeof *info;
+    info->abi_major = VISE_ABI_MAJOR;
+    info->abi_minor = 0;
+    static const char name[] = "Side Mission Markers", version[] = "1.0.0", author[] = "Peron4TheWin";
+    info->name = {name, sizeof name - 1};
+    info->version = {version, sizeof version - 1};
+    info->author = {author, sizeof author - 1};
+    if (host->size >= offsetof(vise_host_api_v1, register_hook) + sizeof host->register_hook && host->register_hook)
+        g_viseHost = host;
+    return VISE_OK;
 }
